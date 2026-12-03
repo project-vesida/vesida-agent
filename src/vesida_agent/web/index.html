@@ -736,6 +736,8 @@
 </main>
 
 <script>
+// Escape values that originate from config/spool/pipeline before using innerHTML
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let currentCfg = null;
 let rawYamlMode = false;
 let peakSharp = 1;
@@ -956,7 +958,7 @@ async function refreshSpool() {
         const dl = (it.kind === 'tdm' || it.kind === 'i02')
           ? `<a href="/api/spool/download/${it.kind}/${encodeURIComponent(it.name)}" download>Download</a>`
           : `${it.files || 0} FITS`;
-        return `<tr><td>${it.kind.toUpperCase()}</td><td>${it.name}</td><td>${(it.bytes/1e3).toFixed(1)} KB</td><td>${dl}</td></tr>`;
+        return `<tr><td>${esc(it.kind.toUpperCase())}</td><td>${esc(it.name)}</td><td>${(it.bytes/1e3).toFixed(1)} KB</td><td>${dl}</td></tr>`;
       }).join('');
   return d;
 }
@@ -1147,7 +1149,7 @@ async function refreshAll() {
           const dl = (it.kind === 'tdm' || it.kind === 'i02')
             ? `<a href="/api/spool/download/${it.kind}/${encodeURIComponent(it.name)}" download>${it.kind.toUpperCase()}</a>`
             : `${it.files || 0} FITS`;
-          return `<tr><td>${it.name}</td><td class="dim">${(it.bytes/1e3).toFixed(1)} KB</td><td>${dl}</td></tr>`;
+          return `<tr><td>${esc(it.name)}</td><td class="dim">${(it.bytes/1e3).toFixed(1)} KB</td><td>${dl}</td></tr>`;
         }).join('');
 
     if (activeTab === 'spool') {
@@ -1155,7 +1157,7 @@ async function refreshAll() {
       rbody.innerHTML = w.records.length === 0
         ? '<tr><td colspan="6" class="dim">No detections yet</td></tr>'
         : w.records.slice(0, 30).map(r =>
-            `<tr><td>${r.object_id}</td><td>${r.node_id}</td><td>${Number(r.utc).toFixed(6)}</td>` +
+            `<tr><td>${esc(r.object_id)}</td><td>${esc(r.node_id)}</td><td>${Number(r.utc).toFixed(6)}</td>` +
             `<td>${Number(r.ra).toFixed(4)}</td><td>${Number(r.dec).toFixed(4)}</td>` +
             `<td>${Number(r.sigma_ra).toFixed(1)} / ${Number(r.sigma_dec).toFixed(1)}</td></tr>`
           ).join('');

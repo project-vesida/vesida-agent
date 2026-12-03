@@ -17,6 +17,7 @@ from vesida_agent.config import AgentConfig
 
 log = logging.getLogger(__name__)
 _INDEX_HTML_PATH = Path(__file__).with_name("index.html")
+_MAX_BODY_BYTES = 1_000_000
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
@@ -29,8 +30,25 @@ def _make_handler(agent: VesidaAgent) -> type[BaseHTTPRequestHandler]:
         def log_message(self, fmt: str, *args: Any) -> None:
             log.debug("HTTP %s - " + fmt, self.address_string(), *args)
 
+        def _csrf_reject_reason(self) -> str | None:
+            """Block cross-site writes from any browser on the observatory LAN.
+
+            Requiring application/json forces a CORS preflight (which this server never
+            answers), and a present Origin must match the Host we were addressed by.
+            This is not authentication; it only stops drive-by CSRF / DNS rebinding.
+            """
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return "Content-Type must be application/json"
+            origin = self.headers.get("Origin")
+            if origin and urlparse(origin).netloc != (self.headers.get("Host") or ""):
+                return "Cross-origin request rejected"
+            return None
+
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
+            if length > _MAX_BODY_BYTES:
+                raise ValueError(f"Request body larger than {_MAX_BODY_BYTES} bytes")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             parsed = json.loads(raw.decode("utf-8"))
             if not isinstance(parsed, dict):
@@ -131,6 +149,10 @@ def _make_handler(agent: VesidaAgent) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
+            reason = self._csrf_reject_reason()
+            if reason:
+                self._send_json({"error": reason}, HTTPStatus.FORBIDDEN)
+                return
             try:
                 body = self._read_json()
             except Exception as exc:
