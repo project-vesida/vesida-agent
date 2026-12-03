@@ -132,6 +132,8 @@ class SystemNtpTimeSource:
         self._lock = threading.Lock()
         self._cached: TimeSyncStatus | None = None
         self._last_poll = 0.0
+        self._refreshing = False
+        self._first_probe = threading.Event()
 
     def now_utc(self) -> datetime:
         return datetime.now(UTC)
@@ -211,12 +213,38 @@ class SystemNtpTimeSource:
         )
 
     def status(self) -> TimeSyncStatus:
+        """Return the cached sync status; never blocks a caller on chronyc/timedatectl.
+
+        `status()` is called once per captured frame. Probing runs subprocesses with
+        up to 2 s timeout each, so a stale cache is refreshed on a background thread
+        instead of stalling the capture loop (which would drop frames every poll).
+        """
         now = time.monotonic()
         with self._lock:
-            if self._cached is None or (now - self._last_poll) >= self.poll_interval_s:
-                self._cached = self._probe()
+            cached = self._cached
+            stale = cached is None or (now - self._last_poll) >= self.poll_interval_s
+            if stale and not self._refreshing:
+                self._refreshing = True
                 self._last_poll = now
-            return self._cached
+                threading.Thread(target=self._refresh, name="timesync-probe", daemon=True).start()
+        if cached is not None:
+            return cached
+        # Very first call: wait briefly for the initial probe instead of returning nothing.
+        self._first_probe.wait(timeout=7.0)
+        with self._lock:
+            return self._cached or TimeSyncStatus(
+                source="ntp:unknown", synchronized=False, detail="time sync status pending"
+            )
+
+    def _refresh(self) -> None:
+        try:
+            st = self._probe()
+        except Exception as exc:  # pragma: no cover - defensive
+            st = TimeSyncStatus(source="ntp:unknown", synchronized=False, detail=f"probe failed: {exc}")
+        with self._lock:
+            self._cached = st
+            self._refreshing = False
+        self._first_probe.set()
 
 
 class GnssPpsTimeSource(SystemNtpTimeSource):
