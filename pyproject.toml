@@ -12,7 +12,8 @@ requires-python = ">=3.11"
 dependencies = [
     "astropy>=6.1",
     "numpy>=2.0",
-    "opta-pipeline>=0.1.0",
+    # Not on PyPI: pin to a tag/commit of the public repo (bump deliberately)
+    "opta-pipeline @ git+https://github.com/project-vesida/opta-pipeline@8490f70df9b8ecbd441695cc52c274e68499a44b",
     "pyyaml>=6.0",
 ]
 
