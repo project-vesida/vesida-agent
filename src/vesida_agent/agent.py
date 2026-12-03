@@ -55,7 +55,10 @@ class VesidaAgent:
         self.spool = LocalSpool(cfg)
 
         self._ctrl_lock = threading.RLock()
+        # One stop event per worker generation: a worker that outlives its join timeout
+        # keeps seeing *its own* stop flag set and can never attach to the next generation.
         self._stop_worker = threading.Event()
+        self._stop_worker.set()
         self._shutdown_event = threading.Event()
 
         self.mode = "IDLE"  # "IDLE" | "BENCH" | "RUNNING" | "ERROR"
@@ -85,6 +88,8 @@ class VesidaAgent:
         self.windows_submitted = 0
         self.windows_processed = 0
         self.windows_dropped = 0
+        self.windows_failed = 0
+        self.capture_errors = 0
         self.tracklets_total = 0
         self.measured_fps = 0.0
         self.sharpness = 0.0
@@ -108,7 +113,11 @@ class VesidaAgent:
             try:
                 if self.cfg.schedule.mode in {"always", "twilight"} and self.mode != "BENCH":
                     sched = evaluate_schedule(self.cfg.site, self.cfg.schedule)
-                    if sched.should_observe and self.mode == "IDLE":
+                    if sched.should_observe and self.mode == "ERROR":
+                        log.warning("Scheduler retrying observation after error: %s", self.last_error)
+                        self.set_mode("IDLE")
+                        self.set_mode("RUNNING")
+                    elif sched.should_observe and self.mode == "IDLE":
                         log.info("Scheduler starting observation: %s", sched.reason)
                         self.set_mode("RUNNING")
                     elif not sched.should_observe and self.mode == "RUNNING":
@@ -134,20 +143,25 @@ class VesidaAgent:
                 return self.mode
 
             try:
-                self._stop_worker.clear()
-                self._window_queue = queue.Queue(maxsize=max(1, self.cfg.stack.max_queued_windows))
-                self._source = self._source_factory(self.cfg, self.time_source)
-                self._source.start()
+                stop = threading.Event()
+                self._stop_worker = stop
+                wq: queue.Queue[list[CapturedFrame] | None] = queue.Queue(
+                    maxsize=max(1, self.cfg.stack.max_queued_windows)
+                )
+                self._window_queue = wq
+                src = self._source_factory(self.cfg, self.time_source)
+                self._source = src
+                src.start()
                 self.mode = new_mode
 
                 if new_mode == "RUNNING":
                     self._reduce_thread = threading.Thread(
-                        target=self._reduce_loop, name="vesida-reduce", daemon=True
+                        target=self._reduce_loop, args=(stop, wq), name="vesida-reduce", daemon=True
                     )
                     self._reduce_thread.start()
 
                 self._capture_thread = threading.Thread(
-                    target=self._capture_loop, name="vesida-capture", daemon=True
+                    target=self._capture_loop, args=(stop, src, wq), name="vesida-capture", daemon=True
                 )
                 self._capture_thread.start()
             except Exception as exc:
@@ -161,10 +175,13 @@ class VesidaAgent:
         self._stop_worker.set()
         with contextlib.suppress(queue.Full):
             self._window_queue.put_nowait(None)
-        if self._capture_thread and self._capture_thread.is_alive():
-            self._capture_thread.join(timeout=3.0)
-        if self._reduce_thread and self._reduce_thread.is_alive():
-            self._reduce_thread.join(timeout=5.0)
+        for th, timeout in ((self._capture_thread, 3.0), (self._reduce_thread, 5.0)):
+            if th and th.is_alive():
+                th.join(timeout=timeout)
+                if th.is_alive():
+                    # Thread is still busy (e.g. a long reduction); it exits on its own
+                    # because its private stop event stays set.
+                    log.warning("%s did not stop within %.0fs; detaching", th.name, timeout)
         self._capture_thread = None
         self._reduce_thread = None
         if self._source is not None:
@@ -270,23 +287,39 @@ class VesidaAgent:
             view, quality=self.cfg.web.jpeg_quality, colorspace=colorspace
         )
 
-    def _capture_loop(self) -> None:
+    _MAX_CONSECUTIVE_CAPTURE_ERRORS = 50
+
+    def _capture_loop(
+        self,
+        stop: threading.Event,
+        src: FrameSource,
+        wq: queue.Queue[list[CapturedFrame] | None],
+    ) -> None:
         batch: list[CapturedFrame] = []
         t_last = time.monotonic()
         fps_ema = 0.0
+        consecutive_errors = 0
 
-        while not self._stop_worker.is_set():
-            src = self._source
-            if src is None:
-                break
+        while not stop.is_set():
             want_preview = self.mode == "BENCH" or self.preview_clients > 0
             try:
                 frame = src.capture(include_preview=want_preview)
+                consecutive_errors = 0
             except Exception as exc:
-                if self._stop_worker.is_set():
+                if stop.is_set():
                     break
-                log.exception("Capture error")
+                consecutive_errors += 1
+                self.capture_errors += 1
                 self.last_error = f"{type(exc).__name__}: {exc}"
+                # Log the first error with traceback, then only every 25th (protects SD card/journal)
+                if consecutive_errors == 1:
+                    log.exception("Capture error")
+                elif consecutive_errors % 25 == 0:
+                    log.error("Capture still failing (%d consecutive): %s", consecutive_errors, exc)
+                if consecutive_errors >= self._MAX_CONSECUTIVE_CAPTURE_ERRORS:
+                    log.error("Giving up on frame source; entering ERROR (scheduler will retry)")
+                    self.mode = "ERROR"
+                    return
                 time.sleep(0.2)
                 continue
 
@@ -328,7 +361,7 @@ class VesidaAgent:
                     batch = []
                     self.current_batch_len = 0
                     try:
-                        self._window_queue.put_nowait(ready)
+                        wq.put_nowait(ready)
                         self.windows_submitted += 1
                     except queue.Full:
                         self.windows_dropped += 1
@@ -338,34 +371,47 @@ class VesidaAgent:
                             len(ready),
                         )
 
-    def _reduce_loop(self) -> None:
-        while not self._stop_worker.is_set():
+    def _reduce_loop(
+        self, stop: threading.Event, wq: queue.Queue[list[CapturedFrame] | None]
+    ) -> None:
+        while not stop.is_set():
             try:
-                frames = self._window_queue.get(timeout=0.5)
+                frames = wq.get(timeout=0.5)
             except queue.Empty:
                 continue
             if frames is None:
                 break
-            self.reducing_active = True
-            self.reducing_started_at = time.monotonic()
+            # A single bad window (pipeline bug, disk full, I/O error) must never
+            # kill the reducer: otherwise the queue fills and every later window is
+            # silently dropped while the UI still shows RUNNING.
             try:
-                res: WindowReductionResult = self.runner.reduce_window(frames)
-            finally:
-                self.reducing_active = False
-            self.windows_processed += 1
-            if res.wcs_summary is not None:
-                self.last_wcs = res.wcs_summary
-            self.recent_windows.appendleft(res.summary_dict())
-            if res.tracklets:
-                self.tracklets_total += res.tracklet_count
-                for rec in res.records:
-                    self.recent_records.appendleft(rec)
-                self.spool.save_detection(
-                    window_id=res.window_id,
-                    tracklets=res.tracklets,
-                    records=res.records,
-                    frames=frames,
-                )
+                self._reduce_one(frames)
+            except Exception as exc:
+                self.windows_failed += 1
+                self.last_error = f"reduce: {type(exc).__name__}: {exc}"
+                log.exception("Window reduction/spooling failed; continuing")
+
+    def _reduce_one(self, frames: list[CapturedFrame]) -> None:
+        self.reducing_active = True
+        self.reducing_started_at = time.monotonic()
+        try:
+            res: WindowReductionResult = self.runner.reduce_window(frames)
+        finally:
+            self.reducing_active = False
+        self.windows_processed += 1
+        if res.wcs_summary is not None:
+            self.last_wcs = res.wcs_summary
+        self.recent_windows.appendleft(res.summary_dict())
+        if res.tracklets:
+            self.tracklets_total += res.tracklet_count
+            for rec in res.records:
+                self.recent_records.appendleft(rec)
+            self.spool.save_detection(
+                window_id=res.window_id,
+                tracklets=res.tracklets,
+                records=res.records,
+                frames=frames,
+            )
 
     def wait_next_preview(self, last_seq: int, timeout: float = 2.0) -> tuple[int, bytes | None]:
         with self._preview_cond:
@@ -564,6 +610,8 @@ class VesidaAgent:
                 "windows_submitted": self.windows_submitted,
                 "windows_processed": self.windows_processed,
                 "windows_dropped": self.windows_dropped,
+                "windows_failed": self.windows_failed,
+                "capture_errors": self.capture_errors,
                 "tracklets_total": self.tracklets_total,
                 "last_window": last_win,
             },
